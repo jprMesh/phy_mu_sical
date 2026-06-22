@@ -1,6 +1,6 @@
-idf_component_register(SRCS "bt_app_core.c"
-                            "display.c"
-                            "sd_wav.c"
-                            "main.c"
-                    INCLUDE_DIRS "."
-                    REQUIRES fatfs sdmmc nvs_flash bt driver u8g2)
+idf_component_register(
+    SRCS "main.c" "bt_app_core.c" "bt_audio.c" "display.c" "sd_card.c" "tracklist.c" "audio_source.c"
+    INCLUDE_DIRS "."
+    REQUIRES fatfs sdmmc nvs_flash bt driver u8g2
+)
+

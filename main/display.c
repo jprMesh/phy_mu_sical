@@ -137,7 +137,7 @@ void display_test_pattern(void)
 void display_hello(void)
 {
     u8g2_ClearBuffer(&u8g2);
-    u8g2_SetFont(&u8g2, u8g2_font_ncenB14_tr);
+    u8g2_SetFont(&u8g2, u8g2_font_helvR14_tf);
     u8g2_DrawStr(&u8g2, 10, 30, "Hello!");
     u8g2_SendBuffer(&u8g2);
 }
