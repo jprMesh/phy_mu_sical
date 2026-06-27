@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "bt_app_core.h"
 
+static const char *TAG = "BT_CORE";
+
 /*********************************
  * STATIC FUNCTION DECLARATIONS
  ********************************/
@@ -45,6 +47,9 @@ static bool bt_app_send_msg(bt_app_msg_t *msg)
         ESP_LOGE(BT_APP_CORE_TAG, "%s xQueue send failed", __func__);
         return false;
     }
+
+    ESP_LOGI(TAG, "BtAppTask stack watermark: %u", 
+         uxTaskGetStackHighWaterMark(s_bt_app_task_handle));
 
     return true;
 }
@@ -115,7 +120,7 @@ bool bt_app_work_dispatch(bt_app_cb_t p_cback, uint16_t event, void *p_params, i
 void bt_app_task_start_up(void)
 {
     s_bt_app_task_queue = xQueueCreate(10, sizeof(bt_app_msg_t));
-    xTaskCreate(bt_app_task_handler, "BtAppTask", 2048, NULL, 10, &s_bt_app_task_handle);
+    xTaskCreate(bt_app_task_handler, "BtAppTask", 4096, NULL, 10, &s_bt_app_task_handle);
 }
 
 void bt_app_task_shut_down(void)

@@ -1,4 +1,3 @@
-#include "display.h"
 #include "u8g2.h"
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
@@ -6,6 +5,9 @@
 #include "esp_rom_sys.h"  // for esp_rom_delay_us
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
+#include "display.h"
+#include "app_state.h"
 
 static const char *TAG = "DISPLAY";
 
@@ -139,6 +141,26 @@ void display_hello(void)
     u8g2_ClearBuffer(&u8g2);
     u8g2_SetFont(&u8g2, u8g2_font_helvR14_tf);
     u8g2_DrawStr(&u8g2, 10, 30, "Hello!");
+    u8g2_SendBuffer(&u8g2);
+}
+
+void display_show_state(app_state_t state)
+{
+    const char *label;
+    switch (state) {
+        case APP_STATE_BOOT:         label = "Booting...";     break;
+        case APP_STATE_NO_CARD:      label = "No card";        break;
+        case APP_STATE_SEARCHING:    label = "Connecting...";  break;
+        case APP_STATE_PLAYING:      label = "Playing";        break;
+        case APP_STATE_PAUSED:       label = "Paused";         break;
+        case APP_STATE_RECONNECTING: label = "Reconnecting...";break;
+        case APP_STATE_ERROR:        label = "Error";          break;
+        default:                     label = "Unknown";        break;
+    }
+
+    u8g2_ClearBuffer(&u8g2);
+    u8g2_SetFont(&u8g2, u8g2_font_helvR14_tf);
+    u8g2_DrawStr(&u8g2, 10, 30, label);
     u8g2_SendBuffer(&u8g2);
 }
 

@@ -17,7 +17,7 @@ int                  tracklist_count(void);
 bool                 tracklist_has_next(void);
 bool                 tracklist_has_prev(void);
 const track_info_t  *tracklist_current(void);
-esp_err_t            tracklist_next(void);
-esp_err_t            tracklist_prev(void);
+esp_err_t            tracklist_advance(void);
+esp_err_t            tracklist_rewind(void);
 void                 tracklist_reset(void);
 

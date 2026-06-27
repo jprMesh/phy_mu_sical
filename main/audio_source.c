@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 #include "esp_log.h"
+#include "freertos/ringbuf.h"
+
+#define READAHEAD_BUF_SIZE  (4 * 1024)
+#define READAHEAD_CHUNK     (1 * 1024)
 
 static const char *TAG = "AUDIO_SOURCE";
 
@@ -26,6 +30,30 @@ typedef struct {
     uint32_t data_offset;
     uint32_t data_size;
 } wav_info_t;
+
+static RingbufHandle_t s_ringbuf = NULL;
+static TaskHandle_t    s_readahead_task = NULL;
+static bool            s_eof = false;
+
+static void readahead_task(void *arg)
+{
+    uint8_t chunk[READAHEAD_CHUNK];
+    while (true) {
+        if (!audio_source_is_open() || s_eof) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        size_t n = fread(chunk, 1, READAHEAD_CHUNK, s_file);
+        if (n > 0) {
+            // blocks if ring buffer is full — that's fine, 
+            // we just wait until the BT side drains some
+            xRingbufferSend(s_ringbuf, chunk, n, portMAX_DELAY);
+        }
+        if (n < READAHEAD_CHUNK) {
+            s_eof = true;  // app_state will handle track advance via callback
+        }
+    }
+}
 
 static bool wav_parse_header(FILE *f, wav_info_t *info)
 {
@@ -94,8 +122,20 @@ static esp_err_t wav_open(const char *path)
 
 static int32_t wav_read(uint8_t *data, int32_t len)
 {
-    return (int32_t)fread(data, 1, len, s_file);
-    // EOF returns a short read (possibly 0) — caller handles track advance
+    if (s_eof && xRingbufferGetMaxItemSize(s_ringbuf) == 0) {
+        return 0;  // truly empty + EOF
+    }
+    size_t received = 0;
+    uint8_t *item = xRingbufferReceiveUpTo(s_ringbuf, &received, 
+                                            pdMS_TO_TICKS(5), len);
+    if (item == NULL) {
+        // buffer momentarily dry but not EOF — return silence
+        memset(data, 0, len);
+        return len;
+    }
+    memcpy(data, item, received);
+    vRingbufferReturnItem(s_ringbuf, item);
+    return (int32_t)received;
 }
 
 // ---- MP3 stub ----
@@ -127,8 +167,12 @@ esp_err_t audio_source_open(const char *filename)
 
     char path[128];
     snprintf(path, sizeof(path), "%s/%s", SD_MOUNT_POINT, filename);
-
     const char *ext = get_extension(filename);
+
+    s_eof = false;
+    ESP_LOGI(TAG, "Free heap before ringbuf: %lu", esp_get_free_heap_size());
+    s_ringbuf = xRingbufferCreate(READAHEAD_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    xTaskCreate(readahead_task, "readahead", 4096, NULL, 5, &s_readahead_task);
 
     if (strcasecmp(ext, "wav") == 0) {
         esp_err_t ret = wav_open(path);
@@ -152,6 +196,14 @@ void audio_source_close(void)
     }
     s_format      = FORMAT_NONE;
     s_data_offset = 0;
+    if (s_readahead_task) {
+        vTaskDelete(s_readahead_task);
+        s_readahead_task = NULL;
+    }
+    if (s_ringbuf) {
+        vRingbufferDelete(s_ringbuf);
+        s_ringbuf = NULL;
+    }
 }
 
 bool audio_source_is_open(void)

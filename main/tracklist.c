@@ -94,7 +94,7 @@ const track_info_t *tracklist_current(void)
     return &s_tracks[s_current];
 }
 
-esp_err_t tracklist_next(void)
+esp_err_t tracklist_advance(void)
 {
     if (!tracklist_has_next()) {
         ESP_LOGW(TAG, "Already at last track");
@@ -105,7 +105,7 @@ esp_err_t tracklist_next(void)
     return ESP_OK;
 }
 
-esp_err_t tracklist_prev(void)
+esp_err_t tracklist_rewind(void)
 {
     if (!tracklist_has_prev()) {
         ESP_LOGW(TAG, "Already at first track");

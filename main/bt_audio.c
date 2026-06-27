@@ -38,6 +38,9 @@
 #define APP_RC_CT_TL_GET_CAPS            (0)
 #define APP_RC_CT_TL_RN_VOLUME_CHANGE    (1)
 
+#define BT_APP_MEDIA_START_CMD  0x0001
+#define BT_APP_MEDIA_STOP_CMD   0x0002
+
 enum {
     BT_APP_STACK_UP_EVT   = 0x0000,    /* event for stack up */
     BT_APP_HEART_BEAT_EVT = 0xff00,    /* event for heart beat */
@@ -99,6 +102,8 @@ static void bt_app_av_state_connecting_hdlr(uint16_t event, void *param);
 static void bt_app_av_state_connected_hdlr(uint16_t event, void *param);
 static void bt_app_av_state_disconnecting_hdlr(uint16_t event, void *param);
 
+static void fire_event(bt_audio_event_t evt);
+
 /*********************************
  * STATIC VARIABLE DEFINITIONS
  ********************************/
@@ -107,7 +112,6 @@ static esp_bd_addr_t s_peer_bda = {0};                        /* Bluetooth Devic
 static uint8_t s_peer_bdname[ESP_BT_GAP_MAX_BDNAME_LEN + 1];  /* Bluetooth Device Name of peer device*/
 static int s_a2d_state = APP_AV_STATE_IDLE;                   /* A2DP global state */
 static int s_media_state = APP_AV_MEDIA_STATE_IDLE;           /* sub states of APP_AV_STATE_CONNECTED */
-static int s_intv_cnt = 0;                                    /* count of heart beat intervals */
 static int s_connecting_intv = 0;                             /* count of heart beat intervals for connecting */
 static uint32_t s_pkt_cnt = 0;                                /* count of packets */
 static esp_avrc_rn_evt_cap_mask_t s_avrc_peer_rn_cap;         /* AVRC target notification event capability bit mask */
@@ -115,6 +119,8 @@ static TimerHandle_t s_tmr;                                   /* handle of heart
 
 static char s_target_device_name[ESP_BT_GAP_MAX_BDNAME_LEN + 1];
 static bt_audio_data_cb_t s_user_data_cb = NULL;
+static bt_audio_event_cb_t s_event_cb = NULL;
+static bool s_media_is_playing = false;
 
 /*********************************
  * STATIC FUNCTION DEFINITIONS
@@ -428,8 +434,11 @@ static void bt_app_av_state_connecting_hdlr(uint16_t event, void *param)
             ESP_LOGI(BT_AV_TAG, "a2dp connected");
             s_a2d_state =  APP_AV_STATE_CONNECTED;
             s_media_state = APP_AV_MEDIA_STATE_IDLE;
+            fire_event(BT_AUDIO_EVT_CONNECTED);
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             s_a2d_state =  APP_AV_STATE_UNCONNECTED;
+            s_media_is_playing = false;
+            fire_event(BT_AUDIO_EVT_DISCONNECTED);
         }
         break;
     }
@@ -458,75 +467,82 @@ static void bt_app_av_state_connecting_hdlr(uint16_t event, void *param)
     }
 }
 
+static void bt_audio_media_cmd_handler(uint16_t event, void *param)
+{
+    // handles externally-dispatched start/stop commands
+    if (event == BT_APP_MEDIA_START_CMD) {
+        if (s_a2d_state == APP_AV_STATE_CONNECTED &&
+            s_media_state == APP_AV_MEDIA_STATE_IDLE) {
+            ESP_LOGI(BT_AV_TAG, "media start cmd: checking source ready...");
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+        }
+    } else if (event == BT_APP_MEDIA_STOP_CMD) {
+        if (s_a2d_state == APP_AV_STATE_CONNECTED &&
+            s_media_state == APP_AV_MEDIA_STATE_STARTED) {
+            ESP_LOGI(BT_AV_TAG, "media stop cmd: suspending...");
+            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+            s_media_state = APP_AV_MEDIA_STATE_STOPPING;
+        }
+    }
+}
+
 static void bt_app_av_media_proc(uint16_t event, void *param)
 {
     esp_a2d_cb_param_t *a2d = NULL;
 
     switch (s_media_state) {
-    case APP_AV_MEDIA_STATE_IDLE: {
-        if (event == BT_APP_HEART_BEAT_EVT) {
-            ESP_LOGI(BT_AV_TAG, "a2dp media ready checking ...");
-            esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-        } else if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
-            a2d = (esp_a2d_cb_param_t *)(param);
+    case APP_AV_MEDIA_STATE_IDLE:
+        // no longer auto-started by heartbeat — driven by bt_audio_media_start()
+        if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
+            a2d = (esp_a2d_cb_param_t *)param;
             if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY &&
-                    a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media ready, starting ...");
+                a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
+                ESP_LOGI(BT_AV_TAG, "source ready, starting media...");
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
                 s_media_state = APP_AV_MEDIA_STATE_STARTING;
             }
         }
         break;
-    }
-    case APP_AV_MEDIA_STATE_STARTING: {
+
+    case APP_AV_MEDIA_STATE_STARTING:
         if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
-            a2d = (esp_a2d_cb_param_t *)(param);
+            a2d = (esp_a2d_cb_param_t *)param;
             if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START &&
-                    a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media start successfully.");
-                s_intv_cnt = 0;
+                a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
+                ESP_LOGI(BT_AV_TAG, "media started.");
                 s_media_state = APP_AV_MEDIA_STATE_STARTED;
+                s_media_is_playing = true;
+                fire_event(BT_AUDIO_EVT_MEDIA_STARTED);
             } else {
-                /* not started successfully, transfer to idle state */
-                ESP_LOGI(BT_AV_TAG, "a2dp media start failed.");
+                ESP_LOGI(BT_AV_TAG, "media start failed.");
                 s_media_state = APP_AV_MEDIA_STATE_IDLE;
             }
         }
         break;
-    }
-    case APP_AV_MEDIA_STATE_STARTED: {
-        if (event == BT_APP_HEART_BEAT_EVT) {
-            /* stop media after 10 heart beat intervals */
-            if (++s_intv_cnt >= 10) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media suspending...");
-                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
-                s_media_state = APP_AV_MEDIA_STATE_STOPPING;
-                s_intv_cnt = 0;
-            }
-        }
+
+    case APP_AV_MEDIA_STATE_STARTED:
+        // no auto-stop — app_state drives this via bt_audio_media_stop()
         break;
-    }
-    case APP_AV_MEDIA_STATE_STOPPING: {
+
+    case APP_AV_MEDIA_STATE_STOPPING:
         if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
-            a2d = (esp_a2d_cb_param_t *)(param);
+            a2d = (esp_a2d_cb_param_t *)param;
             if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND &&
-                    a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
-                ESP_LOGI(BT_AV_TAG, "a2dp media suspend successfully, disconnecting...");
+                a2d->media_ctrl_stat.status == ESP_A2D_MEDIA_CTRL_ACK_SUCCESS) {
+                ESP_LOGI(BT_AV_TAG, "media stopped.");
                 s_media_state = APP_AV_MEDIA_STATE_IDLE;
-                esp_a2d_source_disconnect(s_peer_bda);
-                s_a2d_state = APP_AV_STATE_DISCONNECTING;
+                s_media_is_playing = false;
+                // NOTE: no longer auto-disconnects here — app_state decides
+                fire_event(BT_AUDIO_EVT_MEDIA_STOPPED);
             } else {
-                ESP_LOGI(BT_AV_TAG, "a2dp media suspending...");
-                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+                esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND); // retry
             }
         }
         break;
-    }
-    default: {
-        break;
-    }
+    default: break;
     }
 }
+
 
 static void bt_app_av_state_connected_hdlr(uint16_t event, void *param)
 {
@@ -552,11 +568,12 @@ static void bt_app_av_state_connected_hdlr(uint16_t event, void *param)
     case ESP_A2D_AUDIO_CFG_EVT:
         // not supposed to occur for A2DP source
         break;
-    case ESP_A2D_MEDIA_CTRL_ACK_EVT:
-    case BT_APP_HEART_BEAT_EVT: {
-        bt_app_av_media_proc(event, param);
+    case ESP_A2D_MEDIA_CTRL_ACK_EVT: {
+        bt_app_av_media_proc(event, param);  // ACK handling still needed
         break;
     }
+    case BT_APP_HEART_BEAT_EVT:
+        break;
     case ESP_A2D_REPORT_SNK_DELAY_VALUE_EVT: {
         a2d = (esp_a2d_cb_param_t *)(param);
         ESP_LOGI(BT_AV_TAG, "%s, delay value: %u * 1/10 ms", __func__, a2d->a2d_report_delay_value_stat.delay_value);
@@ -580,6 +597,8 @@ static void bt_app_av_state_disconnecting_hdlr(uint16_t event, void *param)
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             ESP_LOGI(BT_AV_TAG, "a2dp disconnected");
             s_a2d_state =  APP_AV_STATE_UNCONNECTED;
+            s_media_is_playing = false;
+            fire_event(BT_AUDIO_EVT_DISCONNECTED);
         }
         break;
     }
@@ -711,15 +730,31 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
     }
 }
 
+static void fire_event(bt_audio_event_t evt) {
+    if (s_event_cb) s_event_cb(evt);
+}
+
 /*********************************
  * PUBLIC FUNCTION DEFINITIONS
  ********************************/
+
+void bt_audio_media_start(void) {
+    bt_app_work_dispatch(bt_audio_media_cmd_handler, BT_APP_MEDIA_START_CMD, NULL, 0, NULL);
+}
+
+void bt_audio_media_stop(void) {
+    bt_app_work_dispatch(bt_audio_media_cmd_handler, BT_APP_MEDIA_STOP_CMD, NULL, 0, NULL);
+}
 
 bool bt_audio_is_connected(void) {
     return s_a2d_state == APP_AV_STATE_CONNECTED;
 }
 
-esp_err_t bt_audio_init(const char *target_device_name, bt_audio_data_cb_t data_cb) {
+bool bt_audio_media_is_playing(void) {
+    return s_media_is_playing;
+}
+
+esp_err_t bt_audio_init(const char *target_device_name, bt_audio_data_cb_t data_cb, bt_audio_event_cb_t event_cb) {
     char bda_str[18] = {0};
     /* initialize NVS — it is used to store PHY calibration data */
     esp_err_t ret = nvs_flash_init();
@@ -773,6 +808,7 @@ esp_err_t bt_audio_init(const char *target_device_name, bt_audio_data_cb_t data_
     bt_app_work_dispatch(bt_av_hdl_stack_evt, BT_APP_STACK_UP_EVT, NULL, 0, NULL);
 
     s_user_data_cb = data_cb;
+    s_event_cb = event_cb;
 
     return ESP_OK;
 }
